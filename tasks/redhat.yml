@@ -1,0 +1,162 @@
+---
+
+- name: install epel-release
+  become: yes
+  become_user: root
+  ansible.builtin.dnf:
+    name: epel-release
+    state: present
+
+- name: Set python dotless version
+  set_fact:
+    __python_dotless_version: "{{ ansible_python.version.major }}{{ ansible_python.version.minor }}"    
+
+- name: Set PostgreSQL dotless version fact
+  set_fact:
+    __postgresql_version_dotless: "{{ postgresql_version | replace('.', '') }}"
+    __postgresql_command_sep: "{{ postgresql_version is version('10', '>=') | ternary('-', '') }}"
+
+- name: Debug PostgreSQL version information
+  debug:
+    msg: |
+      PostgreSQL version: {{ postgresql_version }}
+      Dotless version: {{ __postgresql_version_dotless }}
+      Command separator: {{ __postgresql_command_sep }}
+      Architecture: {{ ansible_architecture }}
+
+# Using the rpm URL format of the yum module causes Ansible to download the rpm
+# every time to check whether it's installed, so, don't do that.
+
+- name: Install repository key (handled by repository package installation)
+  debug:
+    msg: "GPG key is installed automatically with the PostgreSQL repository package"
+
+
+#https://docs.ansible.com/ansible/latest/collections/community/general/dnf_config_manager_module.html
+- name: Ensure the postgresql repository is disabled
+  ansible.builtin.shell: dnf -qy module disable postgresql
+  become: yes
+  changed_when: false
+  ignore_errors: yes
+
+- name: Remove existing PostgreSQL repository package if present
+  ansible.builtin.shell: rpm -e pgdg-redhat-repo
+  become: yes
+  ignore_errors: yes
+  changed_when: false
+
+- name: Remove existing PostgreSQL repository files
+  ansible.builtin.shell: rm -rf /etc/yum.repos.d/pgdg*.repo
+  become: yes
+  ignore_errors: yes
+  changed_when: false
+
+- name: Install PostgreSQL repository package
+  ansible.builtin.shell: |
+    yum install -y https://download.postgresql.org/pub/repos/yum/reporpms/EL-{{ ansible_distribution_major_version }}-x86_64/pgdg-redhat-repo-latest.noarch.rpm
+  become: yes
+  register: pgdg_repo_install
+  failed_when: pgdg_repo_install.rc != 0
+  changed_when: "'Nothing to do' not in pgdg_repo_install.stdout"
+
+- name: Disable unwanted PostgreSQL repositories
+  ansible.builtin.shell: |
+    dnf config-manager --disable pgdg13 pgdg14 pgdg16 pgdg17
+  become: yes
+  changed_when: false
+  ignore_errors: yes
+
+- name: Install PostgreSQL packages
+  ansible.builtin.shell: |
+    dnf install -y postgresql{{ __postgresql_version_dotless }}-server postgresql{{ __postgresql_version_dotless }}
+  become: yes
+  register: postgresql_install_result
+  failed_when: postgresql_install_result.rc != 0
+  changed_when: "'Nothing to do' not in postgresql_install_result.stdout"
+
+# - name: "Install Python packages"
+#   pip: "name={{ item }}  state=present"
+#   with_items:
+#     - psycopg2-binary
+
+
+
+- name: Check pgdg repository package (RedHat)
+  yum:
+    name: "pgdg-redhat-repo"
+  register: __postgresql_repo_pkg_installed_result
+  ignore_errors: true
+
+
+- name: print some variables
+  ansible.builtin.debug:
+    msg: https://download.postgresql.org/pub/repos/yum/reporpms/{{ postgresql_pgdg_shortfamilies[ansible_distribution]|default("EL") }}-{{ ansible_distribution_major_version }}-{{ ansible_architecture }}/pgdg-{{postgresql_pgdg_families[ansible_distribution] | default("redhat") }}-repo-latest.noarch.rpm
+
+
+
+
+# - name: Install pgdg repository package (RedHat)
+#   yum:
+#     name: >-
+#       https://download.postgresql.org/pub/repos/yum/reporpms/{{ postgresql_pgdg_shortfamilies[ansible_distribution]
+#         | default("EL") }}-{{ ansible_distribution_major_version }}-{{ ansible_architecture }}/pgdg-{{
+#         postgresql_pgdg_families[ansible_distribution] | default("redhat") }}-repo-latest.noarch.rpm
+#   register: __postgresql_yum_result
+#   until: __postgresql_yum_result is succeeded
+#   retries: 5
+#   delay: 5
+#   when: __postgresql_repo_pkg_installed_result is failed
+
+# - name: Collect installed repos
+#   yum:
+#     list: repos
+#   until: __postgresql_yum_repolist_result is succeeded
+#   retries: 5
+#   delay: 5
+#   register: __postgresql_yum_repolist_result
+
+# Not supported (and no good workaround) until there is a solution for https://github.com/ansible/ansible/issues/41178
+# - name: Ensure that only the desired PostgreSQL version's repo is enabled
+#   yum_repository:
+#     name: item.repoid
+#     enabled: "{{ (item.repoid == 'pgdg' ~ __postgresql_version_dotless) if item.repoid.startswith('pgdg') else item.state == 'enabled' }}"
+#   # "{{ __postgresql_yum_repolist_result.results | selectattr('repoid', 'startswith', 'pgdg') | list }}" would be nice
+#   # here but alas there is no `startswith` test
+#   loop: "{{ __postgresql_yum_repolist_result.results }}"
+
+# - name: Install PostgreSQL (RedHat)
+#   yum:
+#     name: postgresql{{ __postgresql_version_dotless }}-server
+
+- name: Check for pgdata directory
+  stat:
+    path: "{{ postgresql_pgdata }}/PG_VERSION"
+  register: pgdata_stat
+  failed_when: false
+
+- name: Initialize database (RedHat < 7)
+  command: /sbin/service postgresql-{{ postgresql_version }} initdb
+  args:
+    warn: false  # Use of /sbin/service is valid here, ignore lint error
+  when: >-
+    ansible_distribution_major_version is version(7, '<')
+      and (pgdata_stat.stat.exists is not defined or not pgdata_stat.stat.exists)
+
+- name: Initialize database (RedHat >= 7)
+  command: >-
+    /usr/pgsql-{{ postgresql_version }}/bin/postgresql-{{ postgresql_version }}-setup initdb
+  when: >-
+    ansible_distribution_major_version is version(7, '>=')
+      and (pgdata_stat.stat.exists is not defined or not pgdata_stat.stat.exists)
+  become: yes
+
+- name: show python version
+  debug:
+    msg: "python major version {{ __python_dotless_version }}"
+
+
+- name: Install psycopg2
+  dnf:
+    name: "python{{ ansible_python.version.major }}-psycopg2"
+    #name: "python{{ __python_dotless_version }}-psycopg2"
+  when: postgresql_install_psycopg2
